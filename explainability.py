@@ -156,3 +156,60 @@ def generate_attention_rollout(model, input_tensor, rgb_img, discard_ratio=0.0):
     """Return a 224x224 RGB Attention Rollout overlay in [0, 1]."""
     cam_2d = compute_attention_rollout_map(model, input_tensor, discard_ratio=discard_ratio)
     return overlay_heatmap(cam_2d, rgb_img)
+
+
+def evaluate_ood_guardrail(
+    student_model: torch.nn.Module,
+    input_tensor: torch.Tensor,
+    rgb_img: np.ndarray,
+    ood_stats: dict | None,
+    maha_limit: float = 31.5,
+    cos_limit: float = 0.65,
+) -> dict:
+    """
+    Detect non-satellite / Out-of-Distribution (OOD) inputs using pixel variance
+    plus calibrated [CLS] feature Mahalanobis distance & prototype cosine similarity.
+    """
+    if float(np.std(rgb_img)) < 0.02:
+        return {
+            "status": "ood",
+            "reason": "Blank or near-uniform image detected (no spatial texture).",
+            "maha_dist": None,
+            "cos_sim": None,
+        }
+
+    if ood_stats is None:
+        return {"status": "valid", "reason": "ok", "maha_dist": None, "cos_sim": None}
+
+    device = input_tensor.device
+    with torch.no_grad():
+        feats = student_model.forward_features(input_tensor)
+        cls_f = feats[:, 0, :]
+        cls_norm = F.normalize(cls_f, dim=-1)
+        prototypes = ood_stats["prototypes"].to(device)
+        raw_means = ood_stats["raw_means"].to(device)
+        inv_cov = ood_stats["inv_cov"].to(device)
+
+        cos_sim = float((cls_norm @ prototypes.T).max().item())
+        diffs = raw_means - cls_f
+        dists = torch.einsum("ij,jk,ik->i", diffs, inv_cov, diffs)
+        maha_dist = float(torch.sqrt(dists.min().clamp_min(0.0)).item())
+
+    if maha_dist > maha_limit or cos_sim < cos_limit:
+        return {
+            "status": "ood",
+            "reason": (
+                f"Input lies outside EuroSAT satellite distribution "
+                f"(Mahalanobis distance = {maha_dist:.1f} > {maha_limit:.1f}, "
+                f"domain similarity = {cos_sim:.3f})."
+            ),
+            "maha_dist": maha_dist,
+            "cos_sim": cos_sim,
+        }
+
+    return {
+        "status": "valid",
+        "reason": "ok",
+        "maha_dist": maha_dist,
+        "cos_sim": cos_sim,
+    }

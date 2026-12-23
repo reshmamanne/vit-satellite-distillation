@@ -18,6 +18,7 @@ from explainability import (
     EVAL_TRANSFORM,
     compute_attention_rollout_map,
     compute_gradcam_map,
+    evaluate_ood_guardrail,
     load_vit_model,
     overlay_heatmap,
 )
@@ -131,6 +132,12 @@ def load_json_if_exists(path: str):
         return None
     with open(path, "r", encoding="utf-8") as f:
         return json.load(f)
+
+
+@st.cache_resource
+def load_ood_stats():
+    p = os.path.join("outputs", "ood_stats.pt")
+    return torch.load(p, map_location="cpu", weights_only=False) if os.path.exists(p) else None
 
 
 @st.cache_data
@@ -272,6 +279,7 @@ except Exception as e:
 results_json = load_json_if_exists(os.path.join("outputs", "results.json"))
 history_json = load_json_if_exists(os.path.join("outputs", "history.json"))
 gradcam_json = load_json_if_exists(os.path.join("outputs", "gradcam_eval.json"))
+ood_stats = load_ood_stats()
 sample_index = load_test_sample_index()
 
 # ------------------------------------------------------------------------------
@@ -333,6 +341,11 @@ with st.sidebar:
             st.warning("No test samples found (`data/eurosat/2750` or `samples/`).")
 
     with st.expander("Advanced Options", expanded=False):
+        enable_ood = st.checkbox(
+            "Non-Satellite OOD Guardrail",
+            value=True,
+            help="Rejects non-satellite images (selfies, documents, UI screenshots, blank tiles) via [CLS] Mahalanobis distance.",
+        )
         overlay_alpha = st.slider("Heatmap Opacity", 0.20, 0.80, 0.50, 0.05)
         target_mode = st.selectbox(
             "Grad-CAM Target Class",
@@ -368,142 +381,164 @@ with tab_live:
         rgb_img = np.float32(proc_image.resize((224, 224))) / 255.0
         img_tensor = EVAL_TRANSFORM(proc_image).unsqueeze(0).to(device)
 
-        has_teacher = "teacher" in models
-        s_pred, s_conf, s_probs, s_lat = predict_with_telemetry(models["student_kd"], img_tensor)
-        target_idx = None if target_mode == "Model's Own Prediction" else CLASS_NAMES.index(target_mode)
-        s_cam, _, _ = compute_gradcam_map(
-            models["student_kd"],
-            img_tensor,
-            target_class=(target_idx if target_idx is not None else CLASS_NAMES.index(s_pred)),
+        ood = (
+            evaluate_ood_guardrail(models["student_kd"], img_tensor, rgb_img, ood_stats)
+            if enable_ood
+            else {"status": "valid", "reason": "ok", "maha_dist": None, "cos_sim": None}
         )
-        s_roll = compute_attention_rollout_map(models["student_kd"], img_tensor)
 
-        t_pred = t_conf = t_probs = t_lat = t_cam = t_roll = None
-        if has_teacher:
-            t_pred, t_conf, t_probs, t_lat = predict_with_telemetry(models["teacher"], img_tensor)
-            speedup = t_lat / s_lat if s_lat > 0 else 1.0
-            t_cam, _, _ = compute_gradcam_map(
-                models["teacher"],
+        def _render_live_predictions() -> None:
+            has_teacher = "teacher" in models
+            s_pred, s_conf, s_probs, s_lat = predict_with_telemetry(models["student_kd"], img_tensor)
+            target_idx = None if target_mode == "Model's Own Prediction" else CLASS_NAMES.index(target_mode)
+            s_cam, _, _ = compute_gradcam_map(
+                models["student_kd"],
                 img_tensor,
-                target_class=(target_idx if target_idx is not None else CLASS_NAMES.index(t_pred)),
+                target_class=(target_idx if target_idx is not None else CLASS_NAMES.index(s_pred)),
             )
-            t_roll = compute_attention_rollout_map(models["teacher"], img_tensor)
-            cam_cos = _cosine_sim(t_cam, s_cam)
-            roll_cos = _cosine_sim(t_roll, s_roll)
+            s_roll = compute_attention_rollout_map(models["student_kd"], img_tensor)
 
-            s1, s2, s3 = st.columns([2.2, 1, 1])
-            with s1:
-                if t_pred == s_pred:
-                    st.markdown(
-                        f'<span class="badge-ok">Teacher &amp; Student Agree: {s_pred}</span>',
-                        unsafe_allow_html=True,
-                    )
-                else:
-                    st.markdown(
-                        f'<span class="badge-warn">Disagreement: Teacher={t_pred} | Student={s_pred}</span>',
-                        unsafe_allow_html=True,
-                    )
-                if sample_true_label:
-                    st.caption(f"Ground Truth: **{sample_true_label}**")
-            with s2:
-                st.caption(f"Grad-CAM Alignment: **{cam_cos:.3f}** (Cosine)")
-            with s3:
-                st.caption(f"Rollout Alignment: **{roll_cos:.3f}** (Cosine)")
+            t_pred = t_conf = t_probs = t_lat = t_cam = t_roll = None
+            if has_teacher:
+                t_pred, t_conf, t_probs, t_lat = predict_with_telemetry(models["teacher"], img_tensor)
+                speedup = t_lat / s_lat if s_lat > 0 else 1.0
+                t_cam, _, _ = compute_gradcam_map(
+                    models["teacher"],
+                    img_tensor,
+                    target_class=(target_idx if target_idx is not None else CLASS_NAMES.index(t_pred)),
+                )
+                t_roll = compute_attention_rollout_map(models["teacher"], img_tensor)
+                cam_cos = _cosine_sim(t_cam, s_cam)
+                roll_cos = _cosine_sim(t_roll, s_roll)
 
-            col_in, col_t, col_s = st.columns([0.9, 1.35, 1.35])
-            with col_in:
-                st.markdown("#### Input Tile")
-                cap = f"Center Crop: {crop_pct}%" if crop_pct < 100 else "224×224 Normalized View"
-                st.image(proc_image.resize((224, 224)), caption=cap, use_column_width=True)
+                s1, s2, s3 = st.columns([2.2, 1, 1])
+                with s1:
+                    if t_pred == s_pred:
+                        st.markdown(
+                            f'<span class="badge-ok">Teacher &amp; Student Agree: {s_pred}</span>',
+                            unsafe_allow_html=True,
+                        )
+                    else:
+                        st.markdown(
+                            f'<span class="badge-warn">Disagreement: Teacher={t_pred} | Student={s_pred}</span>',
+                            unsafe_allow_html=True,
+                        )
+                    if sample_true_label:
+                        st.caption(f"Ground Truth: **{sample_true_label}**")
+                with s2:
+                    st.caption(f"Grad-CAM Alignment: **{cam_cos:.3f}** (Cosine)")
+                with s3:
+                    st.caption(f"Rollout Alignment: **{roll_cos:.3f}** (Cosine)")
 
-            with col_t:
-                st.markdown("#### Teacher (`ViT-Base`)")
-                st.markdown(f"**Prediction:** `{t_pred}`")
-                tm1, tm2 = st.columns(2)
-                tm1.metric("Confidence", f"{t_conf:.1f}%")
-                tm2.metric("Latency", f"{t_lat:.1f} ms")
-                tg1, tg2 = st.columns(2)
-                tg1.image(overlay_heatmap(t_cam, rgb_img, alpha=overlay_alpha), caption="Grad-CAM", use_column_width=True)
-                tg2.image(overlay_heatmap(t_roll, rgb_img, alpha=overlay_alpha), caption="Attention Rollout", use_column_width=True)
+                col_in, col_t, col_s = st.columns([0.9, 1.35, 1.35])
+                with col_in:
+                    st.markdown("#### Input Tile")
+                    cap = f"Center Crop: {crop_pct}%" if crop_pct < 100 else "224×224 Normalized View"
+                    st.image(proc_image.resize((224, 224)), caption=cap, use_column_width=True)
 
-            with col_s:
-                st.markdown("#### Student KD (`ViT-Tiny`)")
-                st.markdown(f"**Prediction:** `{s_pred}`")
-                sm1, sm2 = st.columns(2)
-                sm1.metric("Confidence", f"{s_conf:.1f}%")
-                sm2.metric("Latency", f"{s_lat:.1f} ms", delta=f"{speedup:.1f}× Faster")
-                sg1, sg2 = st.columns(2)
-                sg1.image(overlay_heatmap(s_cam, rgb_img, alpha=overlay_alpha), caption="Grad-CAM", use_column_width=True)
-                sg2.image(overlay_heatmap(s_roll, rgb_img, alpha=overlay_alpha), caption="Attention Rollout", use_column_width=True)
+                with col_t:
+                    st.markdown("#### Teacher (`ViT-Base`)")
+                    st.markdown(f"**Prediction:** `{t_pred}`")
+                    tm1, tm2 = st.columns(2)
+                    tm1.metric("Confidence", f"{t_conf:.1f}%")
+                    tm2.metric("Latency", f"{t_lat:.1f} ms")
+                    tg1, tg2 = st.columns(2)
+                    tg1.image(overlay_heatmap(t_cam, rgb_img, alpha=overlay_alpha), caption="Grad-CAM", use_column_width=True)
+                    tg2.image(overlay_heatmap(t_roll, rgb_img, alpha=overlay_alpha), caption="Attention Rollout", use_column_width=True)
+
+                with col_s:
+                    st.markdown("#### Student KD (`ViT-Tiny`)")
+                    st.markdown(f"**Prediction:** `{s_pred}`")
+                    sm1, sm2 = st.columns(2)
+                    sm1.metric("Confidence", f"{s_conf:.1f}%")
+                    sm2.metric("Latency", f"{s_lat:.1f} ms", delta=f"{speedup:.1f}× Faster")
+                    sg1, sg2 = st.columns(2)
+                    sg1.image(overlay_heatmap(s_cam, rgb_img, alpha=overlay_alpha), caption="Grad-CAM", use_column_width=True)
+                    sg2.image(overlay_heatmap(s_roll, rgb_img, alpha=overlay_alpha), caption="Attention Rollout", use_column_width=True)
+            else:
+                st.markdown(
+                    f'<span class="badge-ok">Student KD Prediction: {s_pred} ({s_conf:.1f}%)</span>',
+                    unsafe_allow_html=True,
+                )
+                st.caption(
+                    ("Ground Truth: **" + sample_true_label + "**  •  " if sample_true_label else "")
+                    + "Cloud Edge Mode (`ViT-Tiny` 5.53M / 22.2 MB) — full Teacher vs. Student benchmarks in Tab 2."
+                )
+                col_in, col_s = st.columns([0.9, 1.8])
+                with col_in:
+                    st.markdown("#### Input Tile")
+                    cap = f"Center Crop: {crop_pct}%" if crop_pct < 100 else "224×224 Normalized View"
+                    st.image(proc_image.resize((224, 224)), caption=cap, use_column_width=True)
+                with col_s:
+                    st.markdown("#### Distilled Student (`ViT-Tiny`)")
+                    st.markdown(f"**Prediction:** `{s_pred}`")
+                    sm1, sm2 = st.columns(2)
+                    sm1.metric("Confidence", f"{s_conf:.1f}%")
+                    sm2.metric("Latency", f"{s_lat:.1f} ms")
+                    sg1, sg2 = st.columns(2)
+                    sg1.image(overlay_heatmap(s_cam, rgb_img, alpha=overlay_alpha), caption="Grad-CAM", use_column_width=True)
+                    sg2.image(overlay_heatmap(s_roll, rgb_img, alpha=overlay_alpha), caption="Attention Rollout", use_column_width=True)
+
+            if ood["status"] == "valid" and s_conf < 70.0:
+                st.warning(
+                    "Borderline / mixed scene (Student confidence < 70%). If this is a wide map, try adjusting **Center-Crop Zoom (%)**."
+                )
+
+            sn_probs = None
+            if show_nokd and "student_noKD" in models:
+                sn_pred, sn_conf, sn_probs, sn_lat = predict_with_telemetry(models["student_noKD"], img_tensor)
+                sn_cam, _, _ = compute_gradcam_map(
+                    models["student_noKD"],
+                    img_tensor,
+                    target_class=(target_idx if target_idx is not None else CLASS_NAMES.index(sn_pred)),
+                )
+                sn_roll = compute_attention_rollout_map(models["student_noKD"], img_tensor)
+                st.markdown("---")
+                nc1, nc2, nc3 = st.columns([1.2, 1, 1])
+                with nc1:
+                    st.markdown("##### Student no-KD Baseline (`ViT-Tiny`)")
+                    st.write(f"**Prediction:** {sn_pred} ({sn_conf:.2f}%) | **Latency:** {sn_lat:.1f} ms")
+                    if t_cam is not None:
+                        st.caption(f"Grad-CAM Alignment vs. Teacher: `{_cosine_sim(t_cam, sn_cam):.3f}`")
+                    else:
+                        st.caption(f"Grad-CAM Similarity vs. Student KD: `{_cosine_sim(s_cam, sn_cam):.3f}`")
+                with nc2:
+                    st.image(overlay_heatmap(sn_cam, rgb_img, alpha=overlay_alpha), caption="no-KD Grad-CAM", use_column_width=True)
+                with nc3:
+                    st.image(overlay_heatmap(sn_roll, rgb_img, alpha=overlay_alpha), caption="no-KD Attention Rollout", use_column_width=True)
+
+            fig_prob = go.Figure()
+            if t_probs is not None:
+                fig_prob.add_trace(go.Bar(name="Teacher (ViT-Base)", x=CLASS_NAMES, y=t_probs * 100, marker_color="#38BDF8"))
+            fig_prob.add_trace(go.Bar(name="Student KD (ViT-Tiny)", x=CLASS_NAMES, y=s_probs * 100, marker_color="#F59E0B"))
+            if sn_probs is not None:
+                fig_prob.add_trace(
+                    go.Bar(name="Student no-KD (ViT-Tiny)", x=CLASS_NAMES, y=sn_probs * 100, marker_color="#94A3B8")
+                )
+            fig_prob.update_layout(
+                title="Class Confidence Distribution (%)",
+                barmode="group",
+                yaxis_title="Probability (%)",
+                template="plotly_dark",
+                paper_bgcolor="rgba(0,0,0,0)",
+                plot_bgcolor="rgba(17,24,39,0.65)",
+                height=300,
+                margin=dict(l=20, r=20, t=40, b=30),
+                legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+            )
+            st.plotly_chart(fig_prob, use_container_width=True)
+
+        if ood["status"] == "ood":
+            st.error(
+                f"**Non-Satellite / Out-of-Distribution Input Detected** — {ood['reason']}\n\n"
+                "Prediction withheld to prevent false closed-set classification. Please upload a clean top-down "
+                "satellite/aerial land-cover image (or zoom in on a single patch with **Center-Crop Zoom (%)** if using a wide map)."
+            )
+            st.image(proc_image.resize((224, 224)), caption="Uploaded Input (Rejected by OOD Guardrail)", width=240)
+            with st.expander("Inspect Raw Tentative Model Output (Unverified OOD)", expanded=False):
+                _render_live_predictions()
         else:
-            st.markdown(
-                f'<span class="badge-ok">Student KD Prediction: {s_pred} ({s_conf:.1f}%)</span>',
-                unsafe_allow_html=True,
-            )
-            st.caption(
-                ("Ground Truth: **" + sample_true_label + "**  •  " if sample_true_label else "")
-                + "Cloud Edge Mode (`ViT-Tiny` 5.53M / 22.2 MB) — full Teacher vs. Student benchmarks in Tab 2."
-            )
-            col_in, col_s = st.columns([0.9, 1.8])
-            with col_in:
-                st.markdown("#### Input Tile")
-                cap = f"Center Crop: {crop_pct}%" if crop_pct < 100 else "224×224 Normalized View"
-                st.image(proc_image.resize((224, 224)), caption=cap, use_column_width=True)
-            with col_s:
-                st.markdown("#### Distilled Student (`ViT-Tiny`)")
-                st.markdown(f"**Prediction:** `{s_pred}`")
-                sm1, sm2 = st.columns(2)
-                sm1.metric("Confidence", f"{s_conf:.1f}%")
-                sm2.metric("Latency", f"{s_lat:.1f} ms")
-                sg1, sg2 = st.columns(2)
-                sg1.image(overlay_heatmap(s_cam, rgb_img, alpha=overlay_alpha), caption="Grad-CAM", use_column_width=True)
-                sg2.image(overlay_heatmap(s_roll, rgb_img, alpha=overlay_alpha), caption="Attention Rollout", use_column_width=True)
-
-        # Optional Student no-KD Comparison Row
-        sn_probs = None
-        if show_nokd and "student_noKD" in models:
-            sn_pred, sn_conf, sn_probs, sn_lat = predict_with_telemetry(models["student_noKD"], img_tensor)
-            sn_cam, _, _ = compute_gradcam_map(
-                models["student_noKD"],
-                img_tensor,
-                target_class=(target_idx if target_idx is not None else CLASS_NAMES.index(sn_pred)),
-            )
-            sn_roll = compute_attention_rollout_map(models["student_noKD"], img_tensor)
-            st.markdown("---")
-            nc1, nc2, nc3 = st.columns([1.2, 1, 1])
-            with nc1:
-                st.markdown("##### Student no-KD Baseline (`ViT-Tiny`)")
-                st.write(f"**Prediction:** {sn_pred} ({sn_conf:.2f}%) | **Latency:** {sn_lat:.1f} ms")
-                if t_cam is not None:
-                    st.caption(f"Grad-CAM Alignment vs. Teacher: `{_cosine_sim(t_cam, sn_cam):.3f}`")
-                else:
-                    st.caption(f"Grad-CAM Similarity vs. Student KD: `{_cosine_sim(s_cam, sn_cam):.3f}`")
-            with nc2:
-                st.image(overlay_heatmap(sn_cam, rgb_img, alpha=overlay_alpha), caption="no-KD Grad-CAM", use_column_width=True)
-            with nc3:
-                st.image(overlay_heatmap(sn_roll, rgb_img, alpha=overlay_alpha), caption="no-KD Attention Rollout", use_column_width=True)
-
-        # Interactive Class Probability Distribution
-        fig_prob = go.Figure()
-        if t_probs is not None:
-            fig_prob.add_trace(go.Bar(name="Teacher (ViT-Base)", x=CLASS_NAMES, y=t_probs * 100, marker_color="#38BDF8"))
-        fig_prob.add_trace(go.Bar(name="Student KD (ViT-Tiny)", x=CLASS_NAMES, y=s_probs * 100, marker_color="#F59E0B"))
-        if sn_probs is not None:
-            fig_prob.add_trace(
-                go.Bar(name="Student no-KD (ViT-Tiny)", x=CLASS_NAMES, y=sn_probs * 100, marker_color="#94A3B8")
-            )
-        fig_prob.update_layout(
-            title="Class Confidence Distribution (%)",
-            barmode="group",
-            yaxis_title="Probability (%)",
-            template="plotly_dark",
-            paper_bgcolor="rgba(0,0,0,0)",
-            plot_bgcolor="rgba(17,24,39,0.65)",
-            height=300,
-            margin=dict(l=20, r=20, t=40, b=30),
-            legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
-        )
-        st.plotly_chart(fig_prob, use_container_width=True)
+            _render_live_predictions()
 
 # ==================== TAB 2: MODEL & KD BENCHMARKS ============================
 with tab_bench:
