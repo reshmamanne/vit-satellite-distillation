@@ -163,17 +163,29 @@ def evaluate_ood_guardrail(
     input_tensor: torch.Tensor,
     rgb_img: np.ndarray,
     ood_stats: dict | None,
-    maha_limit: float = 31.5,
-    cos_limit: float = 0.65,
+    maha_limit: float = 45.5,
+    cos_limit: float = 0.70,
 ) -> dict:
     """
-    Detect non-satellite / Out-of-Distribution (OOD) inputs using pixel variance
-    plus calibrated [CLS] feature Mahalanobis distance & prototype cosine similarity.
+    Detect non-satellite / Out-of-Distribution (OOD) inputs using spatial texture
+    checks (variance + adjacent-pixel correlation) plus calibrated [CLS] feature
+    Mahalanobis distance and prototype cosine similarity.
     """
-    if float(np.std(rgb_img)) < 0.02:
+    std = float(np.std(rgb_img))
+    if std < 0.03:
         return {
             "status": "ood",
             "reason": "Blank or near-uniform image detected (no spatial texture).",
+            "maha_dist": None,
+            "cos_sim": None,
+        }
+
+    a, b = rgb_img[:, :-1, :].ravel(), rgb_img[:, 1:, :].ravel()
+    pixel_corr = float(np.corrcoef(a, b)[0, 1])
+    if pixel_corr < 0.25:
+        return {
+            "status": "ood",
+            "reason": f"Uncorrelated noise / synthetic pattern detected (spatial corr = {pixel_corr:.2f}).",
             "maha_dist": None,
             "cos_sim": None,
         }
@@ -195,13 +207,17 @@ def evaluate_ood_guardrail(
         dists = torch.einsum("ij,jk,ik->i", diffs, inv_cov, diffs)
         maha_dist = float(torch.sqrt(dists.min().clamp_min(0.0)).item())
 
-    if maha_dist > maha_limit or cos_sim < cos_limit:
+    is_ood = (
+        (maha_dist > maha_limit)
+        or (maha_dist > 32.0 and cos_sim < cos_limit)
+        or (cos_sim < 0.60)
+    )
+    if is_ood:
         return {
             "status": "ood",
             "reason": (
                 f"Input lies outside EuroSAT satellite distribution "
-                f"(Mahalanobis distance = {maha_dist:.1f} > {maha_limit:.1f}, "
-                f"domain similarity = {cos_sim:.3f})."
+                f"(Mahalanobis = {maha_dist:.1f}, domain similarity = {cos_sim:.3f})."
             ),
             "maha_dist": maha_dist,
             "cos_sim": cos_sim,
