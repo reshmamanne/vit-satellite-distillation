@@ -1,0 +1,52 @@
+{
+  "Teacher (ViT-Base)": {
+    "test_accuracy_pct": 98.593,
+    "macro_precision": 0.9856,
+    "macro_recall": 0.9855,
+    "macro_f1": 0.9855,
+    "params_M": 85.806,
+    "size_on_disk_MB": 343.29,
+    "GFLOPs_per_forward": 35.126,
+    "latency_ms_p50": 17.332,
+    "latency_ms_p95": 17.651,
+    "latency_ms_mean": 17.363
+  },
+  "Student no-KD (ViT-Tiny)": {
+    "test_accuracy_pct": 98.593,
+    "macro_precision": 0.9851,
+    "macro_recall": 0.9857,
+    "macro_f1": 0.9854,
+    "params_M": 5.526,
+    "size_on_disk_MB": 22.17,
+    "GFLOPs_per_forward": 2.507,
+    "latency_ms_p50": 5.141,
+    "latency_ms_p95": 9.032,
+    "latency_ms_mean": 5.694
+  },
+  "Student KD (ViT-Tiny)": {
+    "test_accuracy_pct": 98.593,
+    "macro_precision": 0.9853,
+    "macro_recall": 0.9857,
+    "macro_f1": 0.9855,
+    "params_M": 5.526,
+    "size_on_disk_MB": 22.17,
+    "GFLOPs_per_forward": 2.507,
+    "latency_ms_p50": 5.424,
+    "latency_ms_p95": 8.1,
+    "latency_ms_mean": 5.701
+  },
+  "_meta": {
+    "device": "Tesla T4",
+    "seed": 42,
+    "batch_for_latency": 1,
+    "teacher_epochs": 5,
+    "student_epochs": 10,
+    "alpha": 0.5,
+    "temperature": 3.0,
+    "split": {
+      "train": 21600,
+      "val": 2700,
+      "test": 2700
+    }
+  }
+}

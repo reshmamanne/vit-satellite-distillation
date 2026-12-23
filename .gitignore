@@ -1,0 +1,14 @@
+# Secrets / Keys
+*.pem
+*.key
+.env
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Large datasets & archives
+data/
+*.zip
